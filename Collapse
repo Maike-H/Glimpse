@@ -1,0 +1,1815 @@
+#Moderne Daten
+
+#World Bank
+
+library(WDI)
+library(tidyverse)
+library(dplyr)
+library(tibble)
+library(readxl)
+library(tibble)
+library(randomForest)
+library(ggplot2)
+library(zoo)
+library(gridExtra)
+library(grid)
+library(caret)
+library(pROC)
+library(tidyr)
+
+
+wdi_data <- WDI(
+  country = "all",
+  indicator = c(
+    "NY.GDP.PCAP.KD",
+    "SP.POP.TOTL"
+  ),
+  start = 1960,
+  end = 2024
+)
+
+wdi_data_clean <- wdi_data %>%
+  select(
+    country,
+    iso2c,
+    iso3c,
+    year,
+    gdp_per_capita = NY.GDP.PCAP.KD,
+    population = SP.POP.TOTL
+  ) %>%
+  filter(!is.na(country))
+
+
+#V-Dem
+
+vdem <- read_csv("V-Dem-CY-Core-v16.csv")
+
+vdem_clean <- vdem %>%
+  select(
+    country_name,
+    country_text_id,
+    year,
+    democracy = v2x_polyarchy,
+    liberal_democracy = v2x_libdem,
+    corruption = v2x_corr,
+    rule_of_law = v2x_rule,
+    freedom_expression = v2x_freexp_altinf,
+    civil_society = v2x_cspart,
+    deliberative_democracy = v2x_delibdem
+  )
+
+vdem_clean <- vdem_clean %>%
+  filter(!is.na(country_name))
+
+vdem_clean <- vdem_clean %>%
+  mutate(
+    country_name = case_when(
+      country_name == "United States of America" ~ "United States",
+      country_name == "Syria" ~ "Syrian Arab Republic",
+      TRUE ~ country_name
+    )
+  )
+
+
+#Uppsala
+conflict <- read_csv("UcdpPrioConflict_v25_1.csv")
+names(conflict)
+glimpse(conflict)
+
+conflict_clean <- conflict %>%
+  select(
+    country = location,
+    year,
+    intensity_level,
+    cumulative_intensity,
+    type_of_conflict,
+    region
+  ) %>%
+  distinct()
+
+glimpse(conflict_clean)
+
+conflict_summary <- conflict_clean %>%
+  group_by(country, year) %>%
+  summarise(
+    conflicts = n(),
+    mean_intensity = mean(intensity_level, na.rm = TRUE),
+    max_intensity = max(intensity_level, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+conflict_summary %>%
+  filter(country %in% c("Syria", "Afghanistan", "Germany")) %>%
+  ggplot(aes(year, conflicts, color = country)) +
+  geom_line(linewidth = 1) +
+  labs(
+    title = "Conflict Counts Over Time",
+    x = "Year",
+    y = "Number of Conflicts"
+  ) +
+  theme_minimal()
+
+conflict_summary <- conflict_summary %>%
+  rename(
+    country_name = country
+  )
+
+
+#mergen
+
+modern_features <- wdi_data_clean %>%
+  left_join(
+    vdem_clean,
+    by = c(
+      "country" = "country_name",
+      "year" = "year"
+    )
+  )
+
+modern_features <- modern_features %>%
+  left_join(
+    conflict_summary,
+    by = c(
+      "country" = "country_name",
+      "year" = "year"
+    )
+  )
+
+glimpse(modern_features)
+summary(modern_features)
+
+#bereinigen
+modern_features <- modern_features %>%
+  mutate(
+    conflicts = replace_na(conflicts, 0),
+    mean_intensity = replace_na(mean_intensity, 0),
+    max_intensity = replace_na(max_intensity, 0)
+  )
+
+modern_features %>%
+  summarise(across(everything(), ~sum(is.na(.))))
+
+modern_model <- modern_features %>%
+  select(
+    country, year, gdp_per_capita, population, democracy, corruption,
+    rule_of_law, conflicts, mean_intensity, max_intensity
+  ) %>%
+  mutate(
+    conflicts = ifelse(is.na(conflicts), 0, conflicts),
+    mean_intensity = ifelse(is.na(mean_intensity), 0, mean_intensity),
+    max_intensity = ifelse(is.na(max_intensity), 0, max_intensity)
+  )
+
+modern_model_clean <- modern_model %>%
+  drop_na(
+    country, year, gdp_per_capita, population,
+    democracy, corruption, rule_of_law
+  )
+
+summary(modern_model_clean)
+
+#logs
+modern_model_clean <- modern_model_clean %>%
+  mutate(
+    log_gdp = log10(gdp_per_capita),
+    log_population = log10(population)
+  )
+
+#gdp-Wachstum
+modern_model_clean <- modern_model_clean %>%
+  arrange(country, year) %>%
+  group_by(country) %>%
+  mutate(
+    gdp_growth =
+      (gdp_per_capita / lag(gdp_per_capita) - 1) * 100
+  ) %>%
+  ungroup()
+
+#Bevölkerungswachstum
+modern_model_clean <- modern_model_clean %>%
+  arrange(country, year) %>%
+  group_by(country) %>%
+  mutate(
+    population_growth =
+      (population / lag(population) - 1) * 100
+  ) %>%
+  ungroup()
+
+
+#fragility index bauen
+modern_model_clean <- modern_model_clean %>%
+  mutate(
+    fragility_score =
+      (1 - democracy) +
+      corruption +
+      (1 - rule_of_law) +
+      conflicts +
+      mean_intensity
+  )
+
+summary(modern_model_clean$fragility_score)
+
+ggplot(
+  modern_model_clean,
+  aes(year, fragility_score, color = country)
+) +
+  geom_line() +
+  theme_minimal()
+
+modern_model_clean %>%
+  filter(country %in% c(
+    "Afghanistan",
+    "Syrian Arab Republic",
+    "Germany",
+    "United States"
+  )) %>%
+  ggplot(
+    aes(year, fragility_score, color = country)
+  ) +
+  geom_line(linewidth = 1) +
+  theme_minimal()
+
+unique(modern_model_clean$country)
+glimpse(modern_model_clean)
+
+
+
+modern_collapse_codebook <- tibble(
+  country = c(
+    "Afghanistan",
+    "Bosnia and Herzegovina",
+    "Croatia",
+    "Serbia",
+    "Kosovo",
+    "Iraq",
+    "Libya",
+    "Somalia",
+    "South Sudan",
+    "Sudan",
+    "Syrian Arab Republic",
+    "Lebanon",
+    "Ethiopia",
+    "Ukraine",
+    "Zimbabwe",
+    "Haiti"
+  ),
+  
+  Collapse_Case_Name = c(
+    "Afghan State Collapse",
+    "Yugoslav Fragmentation",
+    "Yugoslav Fragmentation",
+    "Yugoslav Fragmentation",
+    "Kosovo War / Yugoslav Fragmentation",
+    "Iraq State Destabilization",
+    "Libyan State Breakdown",
+    "Somali State Collapse",
+    "South Sudan Civil War",
+    "Sudanese State Fragmentation",
+    "Syrian Civil War",
+    "Lebanese Systemic Crisis",
+    "Ethiopian Civil Conflict",
+    "Russian Invasion / State Survival Crisis",
+    "Zimbabwe Institutional-Economic Collapse",
+    "Haitian State Breakdown"
+  ),
+  
+  Collapse_Year = c(
+    2021,
+    1992,
+    1991,
+    1991,
+    1999,
+    2003,
+    2011,
+    1991,
+    2013,
+    2011,
+    2011,
+    2019,
+    2020,
+    2022,
+    2000,
+    2021
+  ),
+  
+  Collapse_Severity = c(
+    0.90,
+    0.85,
+    0.75,
+    0.80,
+    0.75,
+    0.75,
+    0.85,
+    1.00,
+    0.70,
+    0.75,
+    0.85,
+    0.55,
+    0.65,
+    0.60,
+    0.60,
+    0.80
+  ),
+  
+  Collapse_Type = c(
+    "state collapse / regime breakdown",
+    "violent fragmentation / civil war",
+    "violent fragmentation / war of independence",
+    "state fragmentation / regime breakdown",
+    "secession conflict / international intervention",
+    "external intervention / state destabilization",
+    "state fragmentation / civil conflict",
+    "loss of central state authority",
+    "civil war / state instability",
+    "fragmentation / civil conflict",
+    "civil war / territorial fragmentation",
+    "economic and institutional crisis",
+    "civil conflict / state destabilization",
+    "external invasion / state survival crisis",
+    "economic-institutional collapse",
+    "state breakdown / institutional collapse"
+  ),
+  
+  Collapse_Driver_Primary = c(
+    "internal / external",
+    "ethnonational fragmentation",
+    "secession / war",
+    "ethnonational fragmentation",
+    "secession / intervention",
+    "external intervention",
+    "civil war",
+    "state failure",
+    "civil war",
+    "fragmentation",
+    "civil war",
+    "economic crisis",
+    "civil war",
+    "external invasion",
+    "economic collapse",
+    "institutional breakdown"
+  ),
+  
+  Internal_External = c(
+    "mixed",
+    "internal",
+    "internal",
+    "internal",
+    "mixed",
+    "mixed",
+    "internal",
+    "internal",
+    "internal",
+    "internal",
+    "internal",
+    "internal",
+    "internal",
+    "external",
+    "internal",
+    "internal"
+  ),
+  
+  Coding_Confidence = c(
+    "high", "high", "high", "high",
+    "medium", "high", "high", "high",
+    "medium", "medium", "high", "medium",
+    "medium", "medium", "medium", "medium"
+  )
+)
+
+modern_model_collapse <- modern_model_clean %>%
+  left_join(
+    modern_collapse_codebook,
+    by = "country"
+  ) %>%
+  mutate(
+    Collapse_Observed = if_else(!is.na(Collapse_Year), 1, 0),
+    Years_To_Collapse = Collapse_Year - year,
+    
+    Pre_Collapse_Window = case_when(
+      Collapse_Observed == 1 &
+        Years_To_Collapse >= 0 &
+        Years_To_Collapse <= 40 ~ 1,
+      TRUE ~ 0
+    ),
+    
+    Future_Collapse_Severity = case_when(
+      Pre_Collapse_Window == 1 ~ Collapse_Severity,
+      TRUE ~ 0
+    )
+  )
+
+#check
+modern_model_collapse %>%
+  filter(Collapse_Observed == 1) %>%
+  distinct(
+    country,
+    Collapse_Case_Name,
+    Collapse_Year,
+    Collapse_Severity,
+    Collapse_Type,
+    Coding_Confidence
+  ) %>%
+  arrange(Collapse_Year) %>%
+  View()
+
+table(modern_model_collapse$Collapse_Observed)
+table(modern_model_collapse$Pre_Collapse_Window)
+
+
+#Historische Daten
+
+#Seshat Equinox
+
+seshat <- read_excel(
+  "Equinox_on_GitHub_June9_2022.xlsx"
+)
+excel_sheets("Equinox_on_GitHub_June9_2022.xlsx")
+
+seshat_main <- read_excel(
+  "Equinox_on_GitHub_June9_2022.xlsx",
+  sheet = "Equinox2020_CanonDat",
+  guess_max = 100000
+)
+
+glimpse(seshat_main)
+names(seshat_main)
+dim(seshat_main)
+
+seshat_ts <- read_excel(
+  "Equinox_on_GitHub_June9_2022.xlsx",
+  sheet = "TSDat123",
+  guess_max = 100000
+)
+
+glimpse(seshat_ts)
+names(seshat_ts)
+dim(seshat_ts)
+seshat_ts %>%
+  select(1:20) %>%
+  head()
+
+seshat_ts_clean <- seshat_ts %>%
+  mutate(
+    across(
+      where(is.numeric),
+      ~na_if(., -999)
+    )
+  )
+
+summary(seshat_ts_clean$PolPop)
+summary(seshat_ts_clean$AdmLev)
+summary(seshat_ts_clean$MilLev)
+
+#features
+historical_ts <- seshat_ts_clean %>%
+  select(
+    NGA,
+    PolID,
+    Time,
+    PolPop,
+    AdmLev,
+    MilLev,
+    ReligLev,
+    SettlHier,
+    GovtBldg,
+    Court,
+    LegCode,
+    Irrigation,
+    Road,
+    WRecord
+  )
+
+glimpse(historical_ts)
+
+#Fragility Score
+historical_ts <- historical_ts %>%
+  mutate(
+    fragility_score =
+      (10 - AdmLev) * 1.5 +
+      (15 - MilLev) * 0.7 +
+      (10 - SettlHier) * 1 +
+      (1 - GovtBldg) * 2 +
+      (1 - Court) * 2 +
+      (1 - LegCode) * 2 +
+      (1 - Irrigation) * 1 +
+      (1 - Road) * 1.5 +
+      (1 - WRecord) * 2
+  )
+
+summary(historical_ts$fragility_score)
+
+historical_ts <- historical_ts %>%
+  arrange(PolID, Time) %>%
+  group_by(PolID) %>%
+  mutate(
+    pop_change =
+      PolPop - lag(PolPop),
+    
+    admin_change =
+      AdmLev - lag(AdmLev),
+    
+    fragility_change =
+      fragility_score - lag(fragility_score)
+  ) %>%
+  ungroup()
+
+summary(historical_ts$fragility_change)
+summary(historical_ts$admin_change)
+summary(historical_ts$pop_change)
+unique(historical_ts$PolID)
+unique(historical_ts$NGA)
+
+
+
+# QUALITATIVE COLLAPSE CODEBOOK
+
+collapse_codebook_historical_v2 <- tibble(
+  PolID = c(
+    "IqAkkad",
+    "IqNAssr",
+    "IqNeoBb",
+    "TrHatNK",
+    "ItRomLR",
+    "ItRomWe",
+    "PeInca*",
+    "MxAztec",
+    "MxClass",
+    "CnMing*",
+    "CnEHan*",
+    "CnWHan*",
+    "CnTangL",
+    "CnYuan*",
+    "IdMajap",
+    "InVijay",
+    "ThAyuth",
+    "KhAngkL",
+    "KhFunaE",
+    "EgPtol2",
+    "JpTokgw",
+    "CnWeiWS",
+    "MlMali*",
+    "MlSong2",
+    "USCahoL",
+    "PeWari*",
+    "InGupta",
+    "InMugl*",
+    "TrByzM3",
+    "TrOttm4"
+  ),
+  
+  Collapse_Case_Name = c(
+    "Akkadian Empire",
+    "Neo-Assyrian Empire",
+    "Neo-Babylonian Empire",
+    "Hittite Empire",
+    "Late Roman Republic",
+    "Western Roman Empire",
+    "Inca Empire",
+    "Aztec Empire",
+    "Classic Maya",
+    "Ming Dynasty",
+    "Eastern Han Dynasty",
+    "Western Han Dynasty",
+    "Late Tang Dynasty",
+    "Yuan Dynasty",
+    "Majapahit Empire",
+    "Vijayanagara Empire",
+    "Ayutthaya Kingdom",
+    "Angkor / Khmer Empire",
+    "Funan Kingdom",
+    "Ptolemaic Egypt",
+    "Tokugawa Japan",
+    "Warring States China",
+    "Mali Empire",
+    "Songhai Empire",
+    "Cahokia",
+    "Wari Empire",
+    "Gupta Empire",
+    "Mughal Empire",
+    "Late Byzantine Empire",
+    "Ottoman Empire"
+  ),
+  
+  Collapse_Year = c(
+    -2200,
+    -609,
+    -539,
+    -1180,
+    -27,
+    476,
+    1533,
+    1521,
+    900,
+    1644,
+    220,
+    9,
+    907,
+    1368,
+    1500,
+    1565,
+    1767,
+    1431,
+    550,
+    -30,
+    1868,
+    -221,
+    1600,
+    1591,
+    1350,
+    1000,
+    550,
+    1857,
+    1453,
+    1922
+  ),
+  
+  Collapse_Severity = c(
+    0.90,
+    0.95,
+    0.75,
+    0.90,
+    0.45,
+    0.95,
+    1.00,
+    1.00,
+    0.85,
+    0.75,
+    0.75,
+    0.55,
+    0.75,
+    0.70,
+    0.70,
+    0.80,
+    0.75,
+    0.75,
+    0.60,
+    0.60,
+    0.30,
+    0.35,
+    0.65,
+    0.85,
+    0.75,
+    0.70,
+    0.60,
+    0.70,
+    0.90,
+    0.75
+  ),
+  
+  Collapse_Type = c(
+    "state breakdown / fragmentation",
+    "imperial collapse / conquest",
+    "external conquest / regime collapse",
+    "Late Bronze Age collapse / state breakdown",
+    "regime transformation",
+    "imperial fragmentation / state collapse",
+    "external conquest / state destruction",
+    "external conquest / institutional destruction",
+    "regional fragmentation / urban decline",
+    "dynastic collapse / regime transition",
+    "dynastic collapse / fragmentation",
+    "dynastic usurpation / regime transition",
+    "dynastic collapse / fragmentation",
+    "dynastic collapse / foreign expulsion",
+    "imperial fragmentation",
+    "military defeat / fragmentation",
+    "external conquest / reconstitution",
+    "administrative erosion / capital abandonment",
+    "political transition / absorption",
+    "external annexation / regime collapse",
+    "political transformation",
+    "violent consolidation / system transition",
+    "imperial fragmentation",
+    "external invasion / state collapse",
+    "regional abandonment / political decline",
+    "regional political collapse",
+    "dynastic decline / regional fragmentation",
+    "colonial conquest / imperial dissolution",
+    "external conquest / imperial collapse",
+    "imperial dissolution / regime transformation"
+  ),
+  
+  Collapse_Driver_Primary = c(
+    "mixed",
+    "conquest",
+    "conquest",
+    "mixed",
+    "elite conflict",
+    "mixed",
+    "conquest",
+    "conquest",
+    "environment / political fragmentation",
+    "mixed",
+    "elite conflict / rebellion",
+    "elite conflict",
+    "rebellion / fragmentation",
+    "rebellion / conquest",
+    "fragmentation",
+    "military defeat",
+    "conquest",
+    "administrative erosion",
+    "political transition",
+    "conquest",
+    "transformation",
+    "violent consolidation",
+    "fragmentation",
+    "conquest",
+    "political decline",
+    "fragmentation",
+    "fragmentation",
+    "conquest",
+    "conquest",
+    "transformation"
+  ),
+  
+  Internal_External = c(
+    "mixed", "mixed", "external", "mixed", "internal",
+    "mixed", "external", "external", "mixed", "mixed",
+    "internal", "internal", "internal", "mixed", "internal",
+    "mixed", "external", "mixed", "mixed", "external",
+    "internal", "mixed", "internal", "external", "internal",
+    "internal", "mixed", "external", "external", "mixed"
+  ),
+  
+  Coding_Confidence = c(
+    "high", "high", "high", "high", "medium",
+    "high", "high", "high", "medium", "high",
+    "high", "medium", "high", "high", "medium",
+    "high", "high", "medium", "low", "medium",
+    "high", "medium", "medium", "high", "medium",
+    "medium", "medium", "high", "high", "high"
+  ),
+  
+  Literature_Basis = c(
+    "Tainter; Diamond; Turchin; comparative collapse literature",
+    "imperial collapse and Near Eastern history literature",
+    "Near Eastern imperial transition literature",
+    "Cline; Late Bronze Age collapse literature",
+    "Tainter; Goldstone; Roman institutional breakdown literature",
+    "Tainter; late antique state fragmentation literature",
+    "Diamond; conquest and state breakdown literature",
+    "conquest and colonial collapse literature",
+    "Diamond; Maya collapse literature",
+    "Turchin; Goldstone; dynastic-cycle literature",
+    "Chinese dynastic cycle literature",
+    "Chinese imperial transition literature",
+    "Chinese dynastic fragmentation literature",
+    "Yuan-Ming transition literature",
+    "comparative imperial decline literature",
+    "Tainter; military defeat and fragmentation literature",
+    "state collapse / conquest literature",
+    "Angkor decline literature",
+    "early Southeast Asian state transition literature",
+    "imperial annexation and regime-collapse literature",
+    "political transformation / institutional continuity literature",
+    "state formation and violent consolidation literature",
+    "West African imperial fragmentation literature",
+    "Saadian invasion and Songhai collapse literature",
+    "Cahokia decline literature",
+    "Andean state collapse literature",
+    "Gupta decline literature",
+    "Mughal decline and colonial conquest literature",
+    "Byzantine collapse and Ottoman conquest literature",
+    "Ottoman dissolution and modern state transition literature"
+  )
+)
+
+# MERGE QUALITATIVE COLLAPSE CODING INTO HISTORICAL TIME SERIES
+collapse_codebook_historical_v2 <- collapse_codebook_historical_v2 %>%
+  filter(PolID %in% unique(historical_ts$PolID))
+
+collapse_codebook_historical_v2 %>%
+  count(Coding_Confidence)
+
+collapse_codebook_historical_v2 %>%
+  select(PolID, Collapse_Case_Name, Collapse_Year, Collapse_Severity, Collapse_Type, Coding_Confidence) %>%
+  View()
+
+historical_ts <- historical_ts %>%
+  select(
+    -any_of(c(
+      "Collapse_Case_Name",
+      "Collapse_Year",
+      "Collapse_Severity",
+      "Collapse_Type",
+      "Collapse_Driver_Primary",
+      "Internal_External",
+      "Coding_Confidence",
+      "Literature_Basis",
+      "Collapse_Observed",
+      "Years_To_Collapse",
+      "Pre_Collapse_Window",
+      "Future_Collapse_Severity"
+    ))
+  ) %>%
+  left_join(
+    collapse_codebook_historical_v2,
+    by = "PolID"
+  ) %>%
+  mutate(
+    Collapse_Observed = if_else(!is.na(Collapse_Year), 1, 0),
+    Years_To_Collapse = Collapse_Year - Time,
+    
+    Pre_Collapse_Window = case_when(
+      Collapse_Observed == 1 &
+        Years_To_Collapse >= 0 &
+        Years_To_Collapse <= 200 ~ 1,
+      TRUE ~ 0
+    ),
+    
+    Future_Collapse_Severity = case_when(
+      Pre_Collapse_Window == 1 ~ Collapse_Severity,
+      TRUE ~ 0
+    )
+  )
+
+historical_ts %>%
+  filter(Collapse_Observed == 1) %>%
+  distinct(
+    PolID,
+    Collapse_Case_Name,
+    Collapse_Year,
+    Collapse_Severity,
+    Collapse_Type,
+    Coding_Confidence
+  ) %>%
+  arrange(Collapse_Year) %>%
+  View()
+
+table(historical_ts$Collapse_Observed)
+table(historical_ts$Pre_Collapse_Window)
+
+
+
+# ============================================================
+# 1. HISTORICAL DATA → META-FEATURES
+# ============================================================
+
+historical_meta_rf <- historical_ts %>%
+  mutate(
+    Administrative_Capacity = rowMeans(
+      cbind(
+        scale(AdmLev),
+        scale(Court),
+        scale(LegCode),
+        scale(GovtBldg)
+      ),
+      na.rm = TRUE
+    ),
+    
+    Military_Organization = as.numeric(scale(MilLev)),
+    
+    Infrastructure_Capacity = rowMeans(
+      cbind(
+        scale(Road),
+        scale(Irrigation)
+      ),
+      na.rm = TRUE
+    ),
+    
+    Information_Complexity = as.numeric(scale(WRecord)),
+    
+    Settlement_Complexity = as.numeric(scale(SettlHier))
+  ) %>%
+  transmute(
+    Dataset = "Historical",
+    Unit = PolID,
+    Source = NGA,
+    Time = Time,
+    
+    Administrative_Capacity,
+    Military_Organization,
+    Infrastructure_Capacity,
+    Information_Complexity,
+    Settlement_Complexity,
+    
+    Collapse_Observed,
+    Pre_Collapse_Window,
+    Future_Collapse_Severity,
+    Years_To_Collapse,
+    Collapse_Case_Name,
+    Collapse_Year,
+    Collapse_Severity,
+    Collapse_Type,
+    Coding_Confidence
+  )
+
+
+# ============================================================
+# 2. MODERN DATA → META-FEATURES
+# ============================================================
+
+modern_meta_rf <- modern_model_collapse %>%
+  arrange(country, year) %>%
+  group_by(country) %>%
+  mutate(
+    democracy_10y = rollmean(democracy, 10, fill = NA, align = "right"),
+    rule_of_law_10y = rollmean(rule_of_law, 10, fill = NA, align = "right"),
+    corruption_10y = rollmean(corruption, 10, fill = NA, align = "right"),
+    conflicts_10y = rollmean(conflicts, 10, fill = NA, align = "right"),
+    intensity_10y = rollmean(mean_intensity, 10, fill = NA, align = "right"),
+    log_gdp_10y = rollmean(log_gdp, 10, fill = NA, align = "right"),
+    log_population_10y = rollmean(log_population, 10, fill = NA, align = "right")
+  ) %>%
+  ungroup() %>%
+  mutate(
+    Administrative_Capacity = rowMeans(
+      cbind(
+        scale(rule_of_law_10y),
+        -scale(corruption_10y),
+        scale(democracy_10y)
+      ),
+      na.rm = TRUE
+    ),
+    
+    Military_Organization = rowMeans(
+      cbind(
+        scale(conflicts_10y),
+        scale(intensity_10y)
+      ),
+      na.rm = TRUE
+    ),
+    
+    Infrastructure_Capacity = as.numeric(scale(log_gdp_10y)),
+    
+    Information_Complexity = as.numeric(scale(democracy_10y)),
+    
+    Settlement_Complexity = as.numeric(scale(log_population_10y))
+  ) %>%
+  transmute(
+    Dataset = "Modern",
+    Unit = country,
+    Source = country,
+    Time = year,
+    
+    Administrative_Capacity,
+    Military_Organization,
+    Infrastructure_Capacity,
+    Information_Complexity,
+    Settlement_Complexity,
+    
+    Collapse_Observed,
+    Pre_Collapse_Window,
+    Future_Collapse_Severity,
+    Years_To_Collapse,
+    Collapse_Case_Name,
+    Collapse_Year,
+    Collapse_Severity,
+    Collapse_Type,
+    Coding_Confidence
+  )
+
+
+# ============================================================
+# 3. MERGE HISTORICAL + MODERN
+# ============================================================
+
+combined_rf_dataset <- bind_rows(
+  historical_meta_rf,
+  modern_meta_rf
+) %>%
+  mutate(
+    collapse_binary = as.factor(Pre_Collapse_Window)
+  ) %>%
+  drop_na(
+    Administrative_Capacity,
+    Military_Organization,
+    Infrastructure_Capacity,
+    Information_Complexity,
+    Settlement_Complexity,
+    collapse_binary
+  )
+
+glimpse(combined_rf_dataset)
+
+table(combined_rf_dataset$Dataset)
+table(combined_rf_dataset$collapse_binary)
+
+
+#Training an den Gesamtdaten
+set.seed(123)
+
+train_index <- sample(
+  1:nrow(combined_rf_dataset),
+  size = 0.8 * nrow(combined_rf_dataset)
+)
+
+train_data <- combined_rf_dataset[train_index, ]
+test_data  <- combined_rf_dataset[-train_index, ]
+
+
+collapse_rf <- randomForest(
+  collapse_binary ~
+    Administrative_Capacity +
+    Military_Organization +
+    Infrastructure_Capacity +
+    Information_Complexity +
+    Settlement_Complexity,
+  
+  data = train_data,
+  
+  ntree = 1000,
+  importance = TRUE
+)
+
+#testen
+predictions <- predict(
+  collapse_rf,
+  newdata = test_data
+)
+
+table(
+  Predicted = predictions,
+  Actual = test_data$collapse_binary
+)
+
+#Wichtigkeit der Variablen
+importance_df <- data.frame(
+  Variable = rownames(importance(collapse_rf)),
+  Importance = importance(collapse_rf)[,1]
+)
+
+importance_df <- importance_df %>%
+  arrange(desc(Importance))
+
+importance_df
+
+
+ggplot(
+  importance_df,
+  aes(
+    x = reorder(Variable, Importance),
+    y = Importance
+  )
+) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Most Important Predictors of Pre-Collapse Patterns",
+    x = "",
+    y = "Random Forest Importance"
+  ) +
+  theme_minimal(base_size = 14)
+
+
+#Filtern nach modernen Staaten für prediction
+
+# ============================================================
+# AKTUELLSTE 40 JAHRE JE LAND
+# ============================================================
+
+recent_states <- modern_meta_rf %>%
+  group_by(Unit) %>%
+  filter(Time >= max(Time, na.rm = TRUE) - 40) %>%
+  ungroup()
+
+recent_states$collapse_probability <- predict(
+  collapse_rf,
+  newdata = recent_states,
+  type = "prob"
+)[,2]
+
+
+#übersicht
+current_risk <- recent_states %>%
+  group_by(Unit) %>%
+  summarise(
+    latest_year = max(Time),
+    latest_probability = collapse_probability[which.max(Time)],
+    avg_probability_10y = mean(
+      collapse_probability[Time >= max(Time) - 10],
+      na.rm = TRUE
+    )
+  ) %>%
+  arrange(desc(latest_probability))
+
+View(current_risk)
+
+
+#zeitverläufe
+
+recent_states %>%
+  filter(Unit %in% c(
+    "Afghanistan",
+    "Sudan",
+    "Libya",
+    "Haiti",
+    "Germany",
+    "China"
+  )) %>%
+  ggplot(aes(Time, collapse_probability, color = Unit)) +
+  geom_line(size = 1.2) +
+  labs(
+    title = "Predicted Pre-Collapse Similarity Over Time",
+    x = "Year",
+    y = "Collapse Probability"
+  ) +
+  theme_minimal(base_size = 14)
+
+
+
+
+#neues training ohne moderne nicht-kollaps fälle
+# Länder, die modern bereits als Kollaps-/Krisenfall codiert sind
+modern_collapse_countries <- modern_meta_rf %>%
+  filter(Collapse_Observed == 1) %>%
+  distinct(Unit) %>%
+  pull(Unit)
+
+modern_collapse_countries
+
+# Trainingsdaten:
+# 1. alle historischen Beobachtungen
+# 2. moderne Länder mit codiertem Kollaps/Krise
+# 3. stabile moderne Vergleichsfälle optional behalten als stichprobe
+
+train_pool <- combined_rf_dataset %>%
+  filter(
+    Dataset == "Historical" |
+      (Dataset == "Modern" & Unit %in% modern_collapse_countries)
+  )
+
+modern_stable_sample <- combined_rf_dataset %>%
+  filter(
+    Dataset == "Modern",
+    !(Unit %in% modern_collapse_countries),
+    collapse_binary == 0
+  ) %>%
+  sample_n(1000)
+
+train_pool <- bind_rows(
+  combined_rf_dataset %>% filter(Dataset == "Historical"),
+  combined_rf_dataset %>% filter(Dataset == "Modern", Unit %in% modern_collapse_countries),
+  modern_stable_sample
+)
+
+#training
+set.seed(123)
+
+train_index <- sample(
+  1:nrow(train_pool),
+  size = 0.8 * nrow(train_pool)
+)
+
+train_data <- train_pool[train_index, ]
+test_data  <- train_pool[-train_index, ]
+
+
+collapse_rf_clean <- randomForest(
+  collapse_binary ~
+    Administrative_Capacity +
+    Military_Organization +
+    Infrastructure_Capacity +
+    Information_Complexity +
+    Settlement_Complexity,
+  data = train_data,
+  ntree = 1000,
+  importance = TRUE
+)
+
+
+#evaluation
+predictions <- predict(
+  collapse_rf_clean,
+  newdata = test_data
+)
+
+table(
+  Predicted = predictions,
+  Actual = test_data$collapse_binary
+)
+
+#prediction pool
+prediction_pool <- modern_meta_rf %>%
+  filter(!(Unit %in% modern_collapse_countries))
+
+
+#neue predictions auf akutelle staaten
+prediction_pool$collapse_similarity <- predict(
+  collapse_rf_clean,
+  newdata = prediction_pool,
+  type = "prob"
+)[,2]
+
+current_predictions <- prediction_pool %>%
+  group_by(Unit) %>%
+  filter(Time == max(Time, na.rm = TRUE)) %>%
+  ungroup() %>%
+  arrange(desc(collapse_similarity))
+
+View(current_predictions)
+
+#risikofälle
+current_predictions %>%
+  select(
+    Unit,
+    Time,
+    collapse_similarity,
+    Administrative_Capacity,
+    Military_Organization,
+    Infrastructure_Capacity,
+    Information_Complexity,
+    Settlement_Complexity
+  ) %>%
+  head(25)
+
+
+# ============================================================
+# TOP 25 RISIKO-LÄNDER
+# ============================================================
+
+top25_countries <- current_predictions %>%
+  slice_max(
+    order_by = collapse_similarity,
+    n = 25
+  ) %>%
+  pull(Unit)
+
+
+# ============================================================
+# TOP 25 LÄNDER NACH COLLAPSE SIMILARITY
+# ============================================================
+
+top25_bar <- current_predictions %>%
+  slice_max(
+    order_by = collapse_similarity,
+    n = 25
+  ) %>%
+  ggplot(
+    aes(
+      x = reorder(Unit, collapse_similarity),
+      y = collapse_similarity
+    )
+  ) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Top 25 States by Predicted Pre-Collapse Similarity",
+    subtitle = "Random Forest model based on historical and modern collapse patterns",
+    x = "",
+    y = "Collapse Similarity"
+  ) +
+  theme_minimal(base_size = 14)
+
+top25_bar
+
+
+
+#noch ein plot für historische beispiele
+
+historical_examples_table <- collapse_codebook_historical_v2 %>%
+  select(
+    `Historical case` = Collapse_Case_Name,
+    `Collapse year` = Collapse_Year,
+    `Severity` = Collapse_Severity,
+    `Type of collapse` = Collapse_Type,
+    `Confidence` = Coding_Confidence
+  ) %>%
+  arrange(desc(Severity)) %>%
+  slice_head(n = 12) %>%
+  mutate(
+    `Collapse year` = ifelse(
+      `Collapse year` < 0,
+      paste0(abs(`Collapse year`), " BCE"),
+      paste0(`Collapse year`, " CE")
+    ),
+    Severity = round(Severity, 2)
+  )
+
+table_theme <- ttheme_minimal(
+  base_size = 10,
+  core = list(
+    fg_params = list(hjust = 0, x = 0.03),
+    bg_params = list(fill = c("white", "#f5f5f5"))
+  ),
+  colhead = list(
+    fg_params = list(fontface = "bold", hjust = 0, x = 0.03),
+    bg_params = list(fill = "#dddddd")
+  )
+)
+
+historical_examples_plot <- tableGrob(
+  historical_examples_table,
+  rows = NULL,
+  theme = table_theme
+)
+
+grid.newpage()
+grid.draw(historical_examples_plot)
+
+
+
+
+#Nochmal ein Neustart
+#Ergänzen von Dynamik Features für präziseres Training
+#Fürs moderne Set Differenz zwischen 10 Jahren
+
+modern_meta_rf <- modern_model_collapse %>%
+  arrange(country, year) %>%
+  group_by(country) %>%
+  mutate(
+    n_timepoints_modern = n(),
+    
+    democracy_10y = rollmean(democracy, 10, fill = NA, align = "right"),
+    rule_of_law_10y = rollmean(rule_of_law, 10, fill = NA, align = "right"),
+    corruption_10y = rollmean(corruption, 10, fill = NA, align = "right"),
+    conflicts_10y = rollmean(conflicts, 10, fill = NA, align = "right"),
+    intensity_10y = rollmean(mean_intensity, 10, fill = NA, align = "right"),
+    log_gdp_10y = rollmean(log_gdp, 10, fill = NA, align = "right"),
+    log_population_10y = rollmean(log_population, 10, fill = NA, align = "right")
+  ) %>%
+  ungroup() %>%
+  mutate(
+    Administrative_Capacity = rowMeans(
+      cbind(
+        scale(rule_of_law_10y),
+        -scale(corruption_10y),
+        scale(democracy_10y)
+      ),
+      na.rm = TRUE
+    ),
+    
+    Military_Organization = rowMeans(
+      cbind(
+        scale(conflicts_10y),
+        scale(intensity_10y)
+      ),
+      na.rm = TRUE
+    ),
+    
+    Infrastructure_Capacity = as.numeric(scale(log_gdp_10y)),
+    Information_Complexity = as.numeric(scale(democracy_10y)),
+    Settlement_Complexity = as.numeric(scale(log_population_10y))
+  ) %>%
+  group_by(country) %>%
+  arrange(year) %>%
+  mutate(
+    admin_change = Administrative_Capacity - lag(Administrative_Capacity, 10),
+    military_change = Military_Organization - lag(Military_Organization, 10),
+    infra_change = Infrastructure_Capacity - lag(Infrastructure_Capacity, 10),
+    info_change = Information_Complexity - lag(Information_Complexity, 10),
+    settlement_change = Settlement_Complexity - lag(Settlement_Complexity, 10)
+  ) %>%
+  ungroup() %>%
+  transmute(
+    Dataset = "Modern",
+    Unit = country,
+    Source = country,
+    Time = year,
+    
+    Administrative_Capacity,
+    Military_Organization,
+    Infrastructure_Capacity,
+    Information_Complexity,
+    Settlement_Complexity,
+    
+    admin_change,
+    military_change,
+    infra_change,
+    info_change,
+    settlement_change,
+    
+    Collapse_Observed,
+    Pre_Collapse_Window,
+    Future_Collapse_Severity,
+    Years_To_Collapse,
+    Collapse_Case_Name,
+    Collapse_Year,
+    Collapse_Severity,
+    Collapse_Type,
+    Coding_Confidence
+  )
+
+
+# HISTORISCHES SET:
+# Meta-Features + Veränderung zwischen Beobachtungspunkten
+historical_meta_rf <- historical_ts %>%
+  mutate(
+    Administrative_Capacity = rowMeans(
+      cbind(
+        scale(AdmLev),
+        scale(Court),
+        scale(LegCode),
+        scale(GovtBldg)
+      ),
+      na.rm = TRUE
+    ),
+    
+    Military_Organization = as.numeric(scale(MilLev)),
+    
+    Infrastructure_Capacity = rowMeans(
+      cbind(
+        scale(Road),
+        scale(Irrigation)
+      ),
+      na.rm = TRUE
+    ),
+    
+    Information_Complexity = as.numeric(scale(WRecord)),
+    Settlement_Complexity = as.numeric(scale(SettlHier))
+  ) %>%
+  group_by(PolID) %>%
+  arrange(Time) %>%
+  mutate(
+    n_timepoints_historical = n(),
+    
+    admin_change = Administrative_Capacity - lag(Administrative_Capacity),
+    military_change = Military_Organization - lag(Military_Organization),
+    infra_change = Infrastructure_Capacity - lag(Infrastructure_Capacity),
+    info_change = Information_Complexity - lag(Information_Complexity),
+    settlement_change = Settlement_Complexity - lag(Settlement_Complexity)
+  ) %>%
+  ungroup() %>%
+  filter(
+    n_timepoints_historical >= 2
+  ) %>%
+  transmute(
+    Dataset = "Historical",
+    Unit = PolID,
+    Source = NGA,
+    Time = Time,
+    
+    Administrative_Capacity,
+    Military_Organization,
+    Infrastructure_Capacity,
+    Information_Complexity,
+    Settlement_Complexity,
+    
+    admin_change,
+    military_change,
+    infra_change,
+    info_change,
+    settlement_change,
+    
+    Collapse_Observed,
+    Pre_Collapse_Window,
+    Future_Collapse_Severity,
+    Years_To_Collapse,
+    Collapse_Case_Name,
+    Collapse_Year,
+    Collapse_Severity,
+    Collapse_Type,
+    Coding_Confidence
+  )
+
+
+# MODERNE KOLLAPSFÄLLE FÜR TRAINING
+modern_training_cases <- modern_meta_rf %>%
+  filter(Collapse_Observed == 1)
+
+
+
+# TRAININGSDATENSATZ:
+# Alle historischen Fälle + nur moderne bekannte Kollapsfälle
+combined_rf_dataset <- bind_rows(
+  historical_meta_rf,
+  modern_training_cases
+) %>%
+  mutate(
+    collapse_binary = as.factor(Pre_Collapse_Window)
+  ) %>%
+  drop_na(
+    Administrative_Capacity,
+    Military_Organization,
+    Infrastructure_Capacity,
+    Information_Complexity,
+    Settlement_Complexity,
+    admin_change,
+    military_change,
+    infra_change,
+    info_change,
+    settlement_change,
+    collapse_binary
+  )
+
+
+
+# PREDICTION POOL:
+# Moderne Staaten ohne codierten Kollapsfall
+prediction_pool <- modern_meta_rf %>%
+  filter(Collapse_Observed == 0) %>%
+  drop_na(
+    Administrative_Capacity,
+    Military_Organization,
+    Infrastructure_Capacity,
+    Information_Complexity,
+    Settlement_Complexity,
+    admin_change,
+    military_change,
+    infra_change,
+    info_change,
+    settlement_change
+  )
+
+
+# ============================================================
+# CHECKS
+# ============================================================
+
+glimpse(combined_rf_dataset)
+
+table(combined_rf_dataset$Dataset)
+table(combined_rf_dataset$collapse_binary)
+
+combined_rf_dataset %>%
+  summarise(
+    total_observations = n(),
+    unique_systems = n_distinct(Unit)
+  )
+
+combined_rf_dataset %>%
+  group_by(Dataset) %>%
+  summarise(
+    observations = n(),
+    unique_systems = n_distinct(Unit),
+    collapse_windows = sum(Pre_Collapse_Window == 1, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+prediction_pool %>%
+  summarise(
+    prediction_observations = n(),
+    prediction_countries = n_distinct(Unit)
+  )
+
+#neues Training - set splitten
+set.seed(42)
+
+train_index <- sample(
+  1:nrow(combined_rf_dataset),
+  0.8 * nrow(combined_rf_dataset)
+)
+
+train_data <- combined_rf_dataset[train_index, ]
+test_data  <- combined_rf_dataset[-train_index, ]
+
+# RANDOM FOREST TRAINIEREN
+collapse_rf_clean <- randomForest(
+  collapse_binary ~
+    Administrative_Capacity +
+    Military_Organization +
+    Infrastructure_Capacity +
+    Information_Complexity +
+    Settlement_Complexity +
+    admin_change +
+    military_change +
+    infra_change +
+    info_change +
+    settlement_change,
+  
+  data = train_data,
+  ntree = 1000,
+  importance = TRUE
+)
+
+print(collapse_rf_clean)
+
+
+# Testen des RF
+predictions <- predict(
+  collapse_rf_clean,
+  newdata = test_data
+)
+
+table(
+  Predicted = predictions,
+  Actual = test_data$collapse_binary
+)
+
+
+#Predictions am Pool
+prediction_pool$collapse_similarity <- predict(
+  collapse_rf_clean,
+  newdata = prediction_pool,
+  type = "prob"
+)[,2]
+
+
+#AKTUELLSTE WERTE JE LAND
+current_predictions <- prediction_pool %>%
+  group_by(Unit) %>%
+  filter(Time == max(Time, na.rm = TRUE)) %>%
+  ungroup() %>%
+  arrange(desc(collapse_similarity))
+
+
+# TOP 25 ANZEIGEN
+current_predictions %>%
+  select(
+    Unit,
+    Time,
+    collapse_similarity,
+    Administrative_Capacity,
+    Military_Organization,
+    Infrastructure_Capacity,
+    Information_Complexity,
+    Settlement_Complexity
+  ) %>%
+  head(25)
+
+
+
+#paar plots
+
+# ============================================================
+# 1. FEATURE IMPORTANCE PLOT
+# ============================================================
+
+importance_df <- data.frame(
+  Variable = rownames(importance(collapse_rf_clean)),
+  Importance = importance(collapse_rf_clean)[, "MeanDecreaseGini"]
+) %>%
+  arrange(desc(Importance))
+
+ggplot(
+  importance_df,
+  aes(
+    x = reorder(Variable, Importance),
+    y = Importance
+  )
+) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Most Important Predictors of Pre-Collapse Similarity",
+    subtitle = "Random Forest model using shared historical-modern meta-features",
+    x = NULL,
+    y = "Variable Importance"
+  ) +
+  theme_minimal(base_size = 14)
+
+
+
+# ============================================================
+# 2. TOP 25 CURRENT STATES BARPLOT
+# ============================================================
+
+top25_bar <- current_predictions %>%
+  slice_max(collapse_similarity, n = 25) %>%
+  ggplot(
+    aes(
+      x = reorder(Unit, collapse_similarity),
+      y = collapse_similarity
+    )
+  ) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Highest Structural Similarity to Pre-Collapse Patterns",
+    subtitle = "Current states not used as known modern collapse cases",
+    x = NULL,
+    y = "Pre-Collapse Similarity"
+  ) +
+  theme_minimal(base_size = 14)
+
+top25_bar
+
+# ============================================================
+# TOP 50 BARPLOT MIT ZAHLEN IN DEN BARS
+# ============================================================
+
+top50_bar <- current_predictions %>%
+  slice_max(collapse_similarity, n = 50) %>%
+  ggplot(
+    aes(
+      x = reorder(Unit, collapse_similarity),
+      y = collapse_similarity
+    )
+  ) +
+  
+  geom_col() +
+  
+  geom_text(
+    aes(
+      label = round(collapse_similarity, 2)
+    ),
+    hjust = -0.1,
+    size = 3.5
+  ) +
+  
+  coord_flip() +
+  
+  ylim(
+    0,
+    max(current_predictions$collapse_similarity, na.rm = TRUE) + 0.08
+  ) +
+  
+  labs(
+    title = "Top 50 States by Predicted Pre-Collapse Similarity",
+    subtitle = "Random Forest model based on historical and modern collapse patterns",
+    x = NULL,
+    y = "Collapse Similarity"
+  ) +
+  
+  theme_minimal(base_size = 14)
+
+top50_bar
+
+# ============================================================
+# 3. HEATMAP: TOP 25 STATES OVER TIME
+# ============================================================
+
+top25_units <- current_predictions %>%
+  slice_max(collapse_similarity, n = 25) %>%
+  pull(Unit)
+
+heatmap_data <- prediction_pool %>%
+  filter(Unit %in% top25_units) %>%
+  mutate(
+    Unit = factor(Unit, levels = rev(top25_units))
+  )
+
+ggplot(
+  heatmap_data,
+  aes(
+    x = Time,
+    y = Unit,
+    fill = collapse_similarity
+  )
+) +
+  geom_tile() +
+  scale_fill_gradient(
+    low = "white",
+    high = "red"
+  ) +
+  labs(
+    title = "Pre-Collapse Similarity Over Time",
+    subtitle = "Top 25 current states by model score",
+    x = "Year",
+    y = NULL,
+    fill = "Similarity"
+  ) +
+  theme_minimal(base_size = 14)
+
+
+combined_rf_dataset %>%
+  filter(Dataset == "Modern") %>%
+  nrow()
+modern_training_cases %>%
+  summarise(
+    unique_systems = n_distinct(Unit)
+  )
+historical_meta_rf %>%
+  summarise(
+    unique_systems = n_distinct(Unit)
+  )
+combined_rf_dataset %>%
+  summarise(
+    unique_systems = n_distinct(Unit)
+  )
+
+
+#welche moderne kollapsstaaten?
+modern_training_cases %>%
+  distinct(Unit) %>%
+  pull(Unit)
+
+
+# ============================================================
+# AUSGEWÄHLTE STAATEN VISUALISIEREN
+# ============================================================
+selected_states <- c(
+  "China",
+  "India",
+  "Israel",
+  "Russia",
+  "United Kingdom",
+  "Germany",
+  "Switzerland",
+  "Norway",
+  "France",
+  "Mexico",
+  "United States"
+)
+
+selected_plot_data <- current_predictions %>%
+  filter(Unit %in% selected_states) %>%
+  arrange(collapse_similarity)
+
+ggplot(
+  selected_plot_data,
+  aes(
+    x = reorder(Unit, collapse_similarity),
+    y = collapse_similarity
+  )
+) +
+  geom_col(fill = "grey40") +
+  
+  geom_text(
+    aes(label = round(collapse_similarity, 2)),
+    hjust = -0.15,
+    size = 4
+  ) +
+  
+  coord_flip() +
+  
+  labs(
+    title = "Selected States by Predicted Pre-Collapse Similarity",
+    subtitle = "Comparison of major contemporary states",
+    x = "",
+    y = "Collapse Similarity"
+  ) +
+  
+  ylim(0, 1) +
+  
+  theme_minimal(base_size = 14)
