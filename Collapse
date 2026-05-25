@@ -1,7 +1,3 @@
-#Moderne Daten
-
-#World Bank
-
 library(WDI)
 library(tidyverse)
 library(dplyr)
@@ -17,7 +13,9 @@ library(caret)
 library(pROC)
 library(tidyr)
 
+#Moderne Daten
 
+#World Bank
 wdi_data <- WDI(
   country = "all",
   indicator = c(
