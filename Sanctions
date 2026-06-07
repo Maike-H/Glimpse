@@ -1,0 +1,809 @@
+library(WDI)
+library(dplyr)
+library(tidyverse)
+library(pdp)
+library(scales)
+library(patchwork)
+library(janitor)
+library(countrycode)
+library(randomForest)
+library(pdp)
+library(ggplot2)
+library(caret)
+
+
+vdem <- read.csv("V-Dem-CY-Full+Others-v16.csv")
+names(vdem)
+
+# 1. V-Dem Daten laden (Demokratie & Korruption)
+vdem_clean <- vdem %>%
+  filter(year >= 1990) %>%
+  select(
+    country_text_id,
+    year,
+    demok_score = v2x_polyarchy,
+    corr_index = v2excrptps,
+    press_freedom = v2x_freexp_altinf
+  )
+
+vdem_clean <- vdem_clean %>%
+  mutate(corr_clean = 1 - corr_index)
+
+# 2. WDI Daten laden (BIP & Handelsverflechtung)
+# NY.GDP.PCAP.PP.CD = BIP pro Kopf (Kaufkraftbereinigt)
+# NE.TRD.GNFS.ZS = Handel in % des BIP
+
+# Indikatoren mit entsprechenden Namen definieren
+indicators <- c("gdp_capita" = "NY.GDP.PCAP.PP.CD", 
+                "trade_gdp" = "NE.TRD.GNFS.ZS")
+
+tryCatch({
+  wdi_data <- WDI(
+    country = "all", 
+    indicator = indicators,
+    start = 1990,
+    end = 2024,
+    extra = TRUE # Fügt Regionen, Einkommensgruppen etc. hinzu
+  )
+  print("Download erfolgreich!")
+}, error = function(e) {
+  print(paste("Fehler:", e$message))
+})
+
+# Nur ISO3-Länder behalten und Aggregate (wie 'World') löschen
+wdi_data_clean <- wdi_data[wdi_data$region != "Aggregates", ]
+
+# 3. Mergen 
+# ISO-Codes der Länder und das Jahr als Anker
+final_data <- vdem_clean %>%
+  inner_join(wdi_data, by = c("country_text_id" = "iso3c", "year" = "year"))
+
+# Check
+head(final_data)
+
+
+
+#GSDB
+# GSDB laden
+gsdb <- read_csv("GSDB_V4.csv") %>%
+  clean_names()
+
+# Überblick
+cat("\nAnzahl Zeilen:", nrow(gsdb))
+cat("\nAnzahl Spalten:", ncol(gsdb), "\n\n")
+
+# Alle Variablennamen anzeigen
+names(gsdb)
+
+# Nach interessanten Variablen suchen
+cat("\n--- Mögliche Erfolgsvariablen ---\n")
+print(names(gsdb)[str_detect(names(gsdb), "success|outcome|result|goal|objective|effect")])
+
+cat("\n--- Länder- und Jahresvariablen ---\n")
+print(names(gsdb)[str_detect(names(gsdb), "country|target|sender|state|iso|year|start|end")])
+
+cat("\n--- Sanktionsvariablen ---\n")
+print(names(gsdb)[str_detect(names(gsdb), "sanction|type|measure|trade|financial|arms|travel|military")])
+
+# Datentypen + erste Zeilen
+glimpse(gsdb)
+head(gsdb)
+View(gsdb)
+names(gsdb)
+
+table(gsdb$success)
+names(final_data)
+
+
+
+gsdb_clean <- gsdb %>%
+  mutate(
+    duration = end - begin,
+    
+    success_binary = case_when(
+      str_detect(success, "success_total") ~ 1,
+      str_detect(success, "success_part") ~ 1,
+      str_detect(success, "nego_settlement") ~ 1,
+      str_detect(success, "failed") ~ 0,
+      str_detect(success, "ongoing") ~ NA_real_,
+      TRUE ~ NA_real_
+    )
+  )
+
+table(gsdb_clean$success_binary, useNA = "always")
+gsdb_clean %>%
+  count(success_binary)
+
+#ongoing rauswerfen - Ausgang ja noch offen
+gsdb_model <- gsdb_clean %>%
+  filter(!is.na(success_binary))
+table(gsdb_model$success_binary)
+
+#Länder in ISO-Codes umwandeln
+
+gsdb_model <- gsdb_model %>%
+  mutate(
+    iso3c = countrycode(
+      sanctioned_state,
+      origin = "country.name",
+      destination = "iso3c"
+    )
+  )
+
+
+table(is.na(gsdb_model$iso3c))
+gsdb_model %>%
+  filter(is.na(iso3c)) %>%
+  count(sanctioned_state, sort = TRUE)
+table(is.na(gsdb_model$iso3c))
+
+summary(gsdb_model$begin)
+
+
+
+# Modellfähige GSDB-Fälle vorbereiten
+gsdb_ready <- gsdb_model %>%
+  filter(
+    !is.na(iso3c),
+    begin >= 1990
+  ) %>%
+  rename(year = begin)
+
+# Mit V-Dem + World Bank Daten mergen
+model_data <- gsdb_ready %>%
+  inner_join(
+    final_data,
+    by = c("iso3c" = "country_text_id", "year" = "year")
+  ) %>%
+  mutate(
+    success_binary = as.factor(success_binary),
+    trade = as.factor(trade),
+    arms = as.factor(arms),
+    military = as.factor(military),
+    financial = as.factor(financial),
+    travel = as.factor(travel),
+    other = as.factor(other),
+    target_mult = as.factor(target_mult),
+    sender_mult = as.factor(sender_mult)
+  ) %>%
+  select(
+    success_binary,
+    duration,
+    trade, arms, military, financial, travel, other,
+    target_mult, sender_mult,
+    demok_score, corr_clean, press_freedom,
+    gdp_capita, trade_gdp
+  ) %>%
+  drop_na()
+
+# Prüfen, wie viel übrig bleibt
+cat("Fälle im Modell:", nrow(model_data), "\n")
+table(model_data$success_binary)
+
+# Train/Test Split
+set.seed(123)
+train_index <- sample(seq_len(nrow(model_data)), size = 0.7 * nrow(model_data))
+
+train_data <- model_data[train_index, ]
+test_data  <- model_data[-train_index, ]
+
+# Random Forest
+rf_model <- randomForest(
+  success_binary ~ .,
+  data = train_data,
+  ntree = 500,
+  importance = TRUE
+)
+
+# Ergebnis
+print(rf_model)
+
+# Test-Vorhersage
+pred <- predict(rf_model, test_data)
+print(table(Predicted = pred, Actual = test_data$success_binary))
+
+# Variable Importance
+importance(rf_model)
+varImpPlot(rf_model)
+
+#plot in schön
+# Variable Importance aus dem RF holen
+imp <- importance(rf_model)
+
+imp_df <- data.frame(
+  Variable = rownames(imp),
+  Importance = imp[, "MeanDecreaseAccuracy"]
+)
+
+# Sortieren
+imp_df <- imp_df %>%
+  arrange(Importance)
+
+# Schöne Namen
+imp_df$Variable <- recode(
+  imp_df$Variable,
+  "trade_gdp" = "Trade dependence",
+  "gdp_capita" = "GDP per capita",
+  "demok_score" = "Democracy",
+  "press_freedom" = "Press freedom",
+  "corr_clean" = "Low corruption",
+  "trade" = "Trade sanctions",
+  "financial" = "Financial sanctions",
+  "duration" = "Duration",
+  "arms" = "Arms sanctions",
+  "military" = "Military sanctions",
+  "travel" = "Travel bans",
+  "other" = "Other sanctions",
+  "sender_mult" = "Multiple senders",
+  "target_mult" = "Multiple targets"
+)
+
+# Plot
+ggplot(imp_df,
+       aes(x = Importance,
+           y = reorder(Variable, Importance))) +
+  
+  geom_col(width = 0.7) +
+  
+  labs(
+    title = "What Determines Whether Sanctions Succeed?",
+    subtitle = "Random Forest analysis of historical sanctions cases",
+    x = "Variable importance",
+    y = NULL
+  ) +
+  
+  theme_minimal(base_size = 14) +
+  
+  theme(
+    plot.title = element_text(face = "bold", size = 18),
+    plot.subtitle = element_text(size = 12),
+    panel.grid.major.y = element_blank()
+  )
+
+#test
+aggregate(
+  trade_gdp ~ success_binary,
+  data = model_data,
+  mean
+)
+
+aggregate(
+  demok_score ~ success_binary,
+  data = model_data,
+  mean
+)
+
+aggregate(
+  press_freedom ~ success_binary,
+  data = model_data,
+  mean
+)
+
+#partial dependence plot
+
+partial(rf_model, pred.var = "trade_gdp") %>%
+  autoplot()
+partial(rf_model, pred.var = "demok_score") %>%
+  autoplot()
+
+#Ist der Effekt real?
+ggplot(model_data,
+       aes(x = demok_score,
+           fill = success_binary)) +
+  geom_density(alpha = 0.4)
+
+ggplot(model_data,
+       aes(x = trade_gdp,
+           fill = success_binary)) +
+  geom_density(alpha = 0.4)
+
+#hübsche plots
+#theme
+theme_glimpse <- function(base_size = 13) {
+  theme_minimal(base_size = base_size) +
+    theme(
+      plot.title = element_text(face = "bold", size = base_size + 4),
+      plot.subtitle = element_text(size = base_size),
+      plot.caption = element_text(size = base_size - 2, color = "grey40"),
+      axis.title = element_text(face = "bold"),
+      panel.grid.minor = element_blank(),
+      panel.grid.major.y = element_blank(),
+      legend.position = "top",
+      legend.title = element_blank()
+    )
+}
+
+# Variable Importance
+imp <- importance(rf_model)
+
+imp_df <- data.frame(
+  variable = rownames(imp),
+  importance = imp[, "MeanDecreaseAccuracy"]
+) %>%
+  mutate(
+    variable = recode(
+      variable,
+      "trade_gdp" = "Trade dependence",
+      "gdp_capita" = "GDP per capita",
+      "demok_score" = "Democracy score",
+      "press_freedom" = "Press freedom",
+      "corr_clean" = "Low corruption",
+      "trade" = "Trade sanctions",
+      "financial" = "Financial sanctions",
+      "duration" = "Duration",
+      "arms" = "Arms sanctions",
+      "military" = "Military sanctions",
+      "travel" = "Travel bans",
+      "other" = "Other sanctions",
+      "sender_mult" = "Multiple senders",
+      "target_mult" = "Multiple targets"
+    )
+  ) %>%
+  arrange(importance)
+
+p_importance <- ggplot(
+  imp_df,
+  aes(x = importance, y = reorder(variable, importance))
+) +
+  geom_col(width = 0.7) +
+  labs(
+    title = "What matters most for sanction success?",
+    subtitle = "Variable importance from a Random Forest model",
+    x = "Variable importance",
+    y = NULL,
+    caption = "Source: GSDB V4, V-Dem, World Bank; model: Random Forest"
+  ) +
+  theme_glimpse()
+
+# Partial dependence: trade
+pdp_trade <- partial(
+  rf_model,
+  pred.var = "trade_gdp",
+  prob = TRUE,
+  which.class = "1",
+  train = train_data
+) %>%
+  as_tibble()
+
+p_trade_pdp <- ggplot(pdp_trade, aes(x = trade_gdp, y = yhat)) +
+  geom_line(linewidth = 1.2) +
+  labs(
+    title = "Trade dependence does not work linearly",
+    subtitle = "Estimated sanction success probability by trade openness",
+    x = "Trade as % of GDP",
+    y = "Estimated success probability",
+    caption = "Partial dependence plot; all other variables averaged by the model"
+  ) +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  theme_glimpse()
+
+# 3. Partial dependence: democracy
+pdp_demok <- partial(
+  rf_model,
+  pred.var = "demok_score",
+  prob = TRUE,
+  which.class = "1",
+  train = train_data
+) %>%
+  as_tibble()
+
+p_demok_pdp <- ggplot(pdp_demok, aes(x = demok_score, y = yhat)) +
+  geom_line(linewidth = 1.2) +
+  labs(
+    title = "The democracy effect is not simple",
+    subtitle = "Estimated sanction success probability by democracy score",
+    x = "Democracy score",
+    y = "Estimated success probability",
+    caption = "Partial dependence plot; 0 = autocratic, 1 = democratic"
+  ) +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  theme_glimpse()
+
+# Density comparison 
+model_data_plot <- model_data %>%
+  mutate(
+    sanction_outcome = recode(
+      as.character(success_binary),
+      "0" = "Failed",
+      "1" = "Successful"
+    )
+  )
+
+p_density_trade <- ggplot(
+  model_data_plot,
+  aes(x = trade_gdp, fill = sanction_outcome)
+) +
+  geom_density(alpha = 0.45) +
+  labs(
+    title = "Successful and failed sanctions cluster differently",
+    subtitle = "Distribution of trade openness by sanction outcome",
+    x = "Trade as % of GDP",
+    y = "Density",
+    caption = "Only modern cases with complete GSDB, V-Dem and World Bank data"
+  ) +
+  theme_glimpse()
+
+# democracy density
+p_density_demok <- ggplot(
+  model_data_plot,
+  aes(x = demok_score, fill = sanction_outcome)
+) +
+  geom_density(alpha = 0.45) +
+  labs(
+    title = "Regime type alone does not explain sanction success",
+    subtitle = "Distribution of democracy scores by sanction outcome",
+    x = "Democracy score",
+    y = "Density",
+    caption = "0 = autocratic, 1 = democratic"
+  ) +
+  theme_glimpse()
+
+# Show
+p_importance
+p_trade_pdp
+p_demok_pdp
+p_density_trade
+p_density_demok
+
+
+#welche variablen trennen Erfolg und Misserfolg wirklich
+model_data %>%
+  group_by(success_binary) %>%
+  summarise(
+    n = n(),
+    trade_gdp = mean(trade_gdp),
+    demok_score = mean(demok_score),
+    press_freedom = mean(press_freedom),
+    corr_clean = mean(corr_clean),
+    gdp_capita = mean(gdp_capita)
+  )
+
+t.test(trade_gdp ~ success_binary, data=model_data)
+
+t.test(demok_score ~ success_binary, data=model_data)
+
+t.test(gdp_capita ~ success_binary, data=model_data)
+
+t.test(press_freedom ~ success_binary, data=model_data)
+
+
+#Reich-arm-Unterschiede?
+aggregate(
+  gdp_capita ~ success_binary,
+  data = model_data,
+  median
+)
+
+aggregate(
+  duration ~ success_binary,
+  data = model_data,
+  median
+)
+
+
+#
+aggregate(
+  trade ~ success_binary,
+  model_data,
+  mean
+)
+
+aggregate(
+  financial ~ success_binary,
+  model_data,
+  mean
+)
+
+aggregate(
+  arms ~ success_binary,
+  model_data,
+  mean
+)
+
+aggregate(
+  military ~ success_binary,
+  model_data,
+  mean
+)
+
+
+#test
+sapply(
+  model_data[, c("trade","financial","arms","military")],
+  class
+)
+
+#umwandeln von factor
+model_data_num <- model_data %>%
+  mutate(
+    trade_num     = as.numeric(as.character(trade)),
+    financial_num = as.numeric(as.character(financial)),
+    arms_num      = as.numeric(as.character(arms)),
+    military_num  = as.numeric(as.character(military)),
+    travel_num    = as.numeric(as.character(travel)),
+    other_num     = as.numeric(as.character(other))
+  )
+
+model_data_num %>%
+  group_by(success_binary) %>%
+  summarise(
+    n = n(),
+    trade_share     = mean(trade_num, na.rm = TRUE),
+    financial_share = mean(financial_num, na.rm = TRUE),
+    arms_share      = mean(arms_num, na.rm = TRUE),
+    military_share  = mean(military_num, na.rm = TRUE),
+    travel_share    = mean(travel_num, na.rm = TRUE),
+    other_share     = mean(other_num, na.rm = TRUE)
+  )
+
+#test
+chisq.test(
+  table(model_data$financial,
+        model_data$success_binary)
+)
+
+chisq.test(
+  table(model_data$military,
+        model_data$success_binary)
+)
+
+#plot
+plot_data <- tibble(
+  sanction = c("Financial",
+               "Military",
+               "Other",
+               "Arms",
+               "Travel",
+               "Trade"),
+  difference = c(10.8, 4.3, 4.1, 0.4, -1.8, -2.6)
+)
+
+ggplot(plot_data,
+       aes(x = reorder(sanction, difference),
+           y = difference,
+           fill = difference > 0)) +
+  geom_col(width = 0.7) +
+  coord_flip() +
+  geom_text(aes(label = sprintf("%.1f pp", difference)),
+            hjust = ifelse(plot_data$difference > 0, -0.1, 1.1),
+            size = 5) +
+  scale_fill_manual(values = c("#d95f5f", "#4aa3a2"),
+                    guide = "none") +
+  labs(
+    title = "Which sanction types are associated with success?",
+    subtitle = "Difference in occurrence between successful and failed sanctions",
+    x = NULL,
+    y = "Percentage point difference"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold")
+  )
+
+
+#Balanced Accuracy für den RF
+conf <- confusionMatrix(
+  pred,
+  test_data$success_binary,
+  positive = "1"
+)
+
+conf
+
+saveRDS(rf_model, "rf_model.rds")
+saveRDS(final_data, "final_data.rds")
+saveRDS(model_data, "model_data.rds")
+
+#connect mit shiny app
+install.packages("rsconnect")
+library(rsconnect)
+rsconnect::setAccountInfo(name='custom',
+                          token='custom',
+                          secret='custom')
+
+#veröffentlichen
+setwd("C:/Users/custom/SanctionSimulator")
+rsconnect::deployApp()
+
+
+#App aus separater R Datei
+library(shiny)
+library(tidyverse)
+library(scales)
+library(randomForest)
+
+rf_model <- readRDS("rf_model.rds")
+final_data <- readRDS("final_data.rds")
+model_data <- readRDS("model_data.rds")
+
+# Country profiles
+latest_year <- max(final_data$year, na.rm = TRUE)
+
+country_profiles <- final_data %>%
+  filter(year == latest_year) %>%
+  filter(
+    !is.na(country),
+    !is.na(country_text_id),
+    !is.na(demok_score),
+    !is.na(press_freedom),
+    !is.na(corr_clean),
+    !is.na(gdp_capita),
+    !is.na(trade_gdp)
+  ) %>%
+  distinct(country, country_text_id, .keep_all = TRUE) %>%
+  arrange(country)
+
+# UI
+ui <- fluidPage(
+  
+  titlePanel("Sanctions Explorer"),
+  
+  sidebarLayout(
+    
+    sidebarPanel(
+      
+      selectInput(
+        inputId = "country",
+        label = "Target country",
+        choices = country_profiles$country,
+        selected = "Iran"
+      ),
+      
+      sliderInput(
+        inputId = "duration",
+        label = "Duration of sanctions (years)",
+        min = 1,
+        max = 20,
+        value = 3,
+        step = 1
+      ),
+      
+      checkboxInput("trade", "Trade sanctions", value = FALSE),
+      checkboxInput("financial", "Financial sanctions", value = TRUE),
+      checkboxInput("arms", "Arms sanctions", value = FALSE),
+      checkboxInput("military", "Military sanctions", value = FALSE),
+      checkboxInput("travel", "Travel bans", value = FALSE),
+      checkboxInput("other", "Other sanctions", value = FALSE),
+      
+      selectInput(
+        inputId = "sender_mult",
+        label = "Sender structure",
+        choices = c(
+          "Single sender" = 0,
+          "Multiple senders" = 1
+        ),
+        selected = 1
+      ),
+    ),
+    
+    mainPanel(
+      
+      h3("Estimated probability of sanction success"),
+      
+      h1(textOutput("probability")),
+      
+      br(),
+      
+      h4("Country profile used by the model"),
+      tableOutput("country_profile"),
+      
+      br(),
+      
+      h4("Interpretation"),
+      textOutput("interpretation"),
+      
+      br(),
+      
+      tags$small(
+        "Note: This tool does not predict the future. It compares the selected scenario with historical sanction cases in the training data."
+      )
+    )
+  )
+)
+
+# Server
+server <- function(input, output, session) {
+  
+  selected_country <- reactive({
+    country_profiles %>%
+      filter(country == input$country) %>%
+      slice(1)
+  })
+  
+  input_data <- reactive({
+    
+    ctry <- selected_country()
+    
+    tibble(
+      duration = input$duration,
+      
+      trade = factor(as.numeric(input$trade), levels = levels(model_data$trade)),
+      arms = factor(as.numeric(input$arms), levels = levels(model_data$arms)),
+      military = factor(as.numeric(input$military), levels = levels(model_data$military)),
+      financial = factor(as.numeric(input$financial), levels = levels(model_data$financial)),
+      travel = factor(as.numeric(input$travel), levels = levels(model_data$travel)),
+      other = factor(as.numeric(input$other), levels = levels(model_data$other)),
+      
+      target_mult = factor("0", levels = levels(model_data$target_mult)),
+      sender_mult = factor(as.numeric(input$sender_mult), levels = levels(model_data$sender_mult)),
+      
+      demok_score = ctry$demok_score,
+      corr_clean = ctry$corr_clean,
+      press_freedom = ctry$press_freedom,
+      gdp_capita = ctry$gdp_capita,
+      trade_gdp = ctry$trade_gdp
+    )
+  })
+  
+  prediction <- reactive({
+    predict(rf_model, input_data(), type = "prob")[, "1"]
+  })
+  
+  output$probability <- renderText({
+    percent(prediction(), accuracy = 1)
+  })
+  
+  output$country_profile <- renderTable({
+    ctry <- selected_country()
+    
+    tibble(
+      Indicator = c(
+        "Year",
+        "Democracy (0–1)",
+        "Press freedom (0–1)",
+        "Corruption control index (-3.2 to +4.1)",
+        "GDP per capita (PPP USD)",
+        "Trade openness (% GDP)"
+      ),
+      Value = c(
+        ctry$year,
+        round(ctry$demok_score, 2),
+        round(ctry$press_freedom, 2),
+        round(ctry$corr_index, 2),
+        comma(round(ctry$gdp_capita, 0)),
+        paste0(round(ctry$trade_gdp, 1), "%")
+      )
+    )
+  })
+  
+  output$interpretation <- renderText({
+    
+    prob <- prediction()
+    ctry <- selected_country()
+    
+    risk_text <- case_when(
+      prob >= 0.70 ~ "Historically, similar cases were associated with a relatively high probability of sanction success.",
+      prob >= 0.45 ~ "Historically, similar cases fell into a mixed zone where outcomes were uncertain.",
+      TRUE ~ "Historically, similar cases were associated with a relatively low probability of sanction success."
+    )
+    
+    context <- c()
+    
+    if (ctry$trade_gdp < 40) {
+      context <- c(context, "The target country has comparatively low trade exposure, which may reduce the leverage of external economic pressure.")
+    } else if (ctry$trade_gdp > 90) {
+      context <- c(context, "The target country is highly trade-dependent, but the historical data suggest that this relationship is not linear.")
+    } else {
+      context <- c(context, "The target country has a medium level of trade exposure, a range in which historical outcomes vary strongly.")
+    }
+    
+    if (ctry$gdp_capita < median(model_data$gdp_capita, na.rm = TRUE)) {
+      context <- c(context, "Its GDP per capita is below the median of the modeled cases, which historically appears more common among successful sanctions.")
+    } else {
+      context <- c(context, "Its GDP per capita is above the median of the modeled cases, which may indicate greater economic resilience.")
+    }
+    
+    if (input$financial) {
+      context <- c(context, "Financial sanctions were more common among successful cases in the analyzed dataset.")
+    }
+    
+    paste(
+      risk_text,
+      paste(context, collapse = " "),
+      sep = " "
+    )
+  })
+}
+
+# Run App
+shinyApp(ui = ui, server = server)
